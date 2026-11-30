@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       verify_only:
-        description: Run native product and locked benchmark checks on macOS and Linux
+        description: Run native product and locked benchmark checks on Windows, macOS and Linux
         default: false
         type: boolean
       publish:
@@ -43,12 +43,8 @@ jobs:
           VERIFY_ONLY: ${{ inputs.verify_only }}
           PUBLISH: ${{ inputs.publish }}
         run: |
-          [[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$VERIFY_ONLY" == true ]]; then
-            [[ "$PUBLISH" == false ]]
-          else
-            [[ "$GITHUB_REF" == refs/heads/main ]]
-          fi
+          [[ "$GITHUB_REF" == refs/heads/main && "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERIFY_ONLY" != true || "$PUBLISH" != true ]]
       - name: Match the rehearsal to both immutable commits
         if: inputs.publish
         env:
@@ -65,69 +61,81 @@ jobs:
   verify:
     name: Native verification on ${{ matrix.os }}
     needs: candidate
-    if: inputs.verify_only
+    if: ${{ !inputs.publish }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-latest]
+        os: [macos-15, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
-        working-directory: core
+    env:
+      PIP_NO_CACHE_DIR: '1'
     steps:
-      - name: Check out both pinned revisions
-        working-directory: .
+      - &checkout-core
+        name: Check out the reviewed core revision
+        shell: bash
         env:
-          CORE_READ_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
-          BENCHMARK_READ_KEY: ${{ secrets.BENCHMARK_READ_KEY }}
-        run: |
-          exec >"$RUNNER_TEMP/checkout.log" 2>&1
+          READ_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+          REPOSITORY: ${{ github.repository }}-core
+          REVISION: ${{ inputs.core_sha }}
+          CHECKOUT_DIR: .
+        run: &private-checkout |
+          exec >"$RUNNER_TEMP/checkout-${REPOSITORY##*/}.log" 2>&1
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
           umask 077
-          keys=$(mktemp -d "$RUNNER_TEMP/verify-ssh.XXXXXX")
-          trap 'rm -f "$keys/core" "$keys/benchmark" "$keys/known_hosts"; rmdir "$keys"' EXIT
-          printf '%s\n' "$CORE_READ_KEY" | tr -d '\r' > "$keys/core"
-          printf '%s\n' "$BENCHMARK_READ_KEY" | tr -d '\r' > "$keys/benchmark"
-          unset CORE_READ_KEY BENCHMARK_READ_KEY
+          keys=$(mktemp -d)
+          trap 'rm -f -- "$keys/key" "$keys/known_hosts"; rmdir -- "$keys"' EXIT
+          printf '%s\n' "$READ_KEY" | tr -d '\r' > "$keys/key"
+          unset READ_KEY
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keys/known_hosts"
-          checkout() {
-            local dest=$1 slug=$2 revision=$3
-            git init -q "$dest"
-            git -C "$dest" remote add origin "https://github.com/$slug.git"
-            GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$keys/known_hosts' -i '$keys/$dest'" \
-              git -C "$dest" fetch -q --no-tags --depth=1 "git@github.com:$slug.git" "$revision"
-            git -C "$dest" checkout -q --detach FETCH_HEAD
-            test "$(git -C "$dest" rev-parse HEAD)" = "$revision"
-          }
-          checkout core "$GITHUB_REPOSITORY-core" "$CORE_SHA"
-          benchmark="$GITHUB_REPOSITORY_OWNER/wwtpfin-benchmarks"
-          test "$(jq -er .repository core/benchmark.lock.json)" = "https://github.com/$benchmark.git"
-          revision=$(jq -er .revision core/benchmark.lock.json)
+          git init -q "$CHECKOUT_DIR"
+          git -C "$CHECKOUT_DIR" remote add origin "https://github.com/$REPOSITORY.git"
+          GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$keys/known_hosts' -i '$keys/key'" \
+            git -C "$CHECKOUT_DIR" fetch -q --no-tags --depth=1 "git@github.com:$REPOSITORY.git" "$REVISION"
+          rm -f -- "$keys/key"
+          git -C "$CHECKOUT_DIR" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$CHECKOUT_DIR" rev-parse HEAD)" = "$REVISION"
+      - name: Read the locked benchmark revision
+        id: benchmark
+        run: |
+          exec >"$RUNNER_TEMP/benchmark-lock.log" 2>&1
+          test "$(jq -er .repository benchmark.lock.json)" = "https://github.com/$GITHUB_REPOSITORY_OWNER/wwtpfin-benchmarks.git"
+          revision=$(jq -er .revision benchmark.lock.json)
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
-          checkout benchmark "$benchmark" "$revision"
+          printf 'sha=%s\n' "$revision" >>"$GITHUB_OUTPUT"
+      - name: Check out the locked benchmark
+        shell: bash
+        env:
+          READ_KEY: ${{ secrets.BENCHMARK_READ_KEY }}
+          REPOSITORY: ${{ github.repository_owner }}/wwtpfin-benchmarks
+          REVISION: ${{ steps.benchmark.outputs.sha }}
+          CHECKOUT_DIR: ${{ runner.temp }}/benchmark
+        run: *private-checkout
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
       - name: Install development dependencies
-        run: |
-          exec >"$RUNNER_TEMP/install.log" 2>&1
-          python -m venv .venv
-          .venv/bin/python -m pip install -e '.[dev]'
+        run: python -m pip install -e '.[dev]' >"$RUNNER_TEMP/install.log" 2>&1
       - name: Run the full product suite
         run: |
-          export PYTEST_ADDOPTS="--junitxml=$RUNNER_TEMP/product.xml"
-          make test >"$RUNNER_TEMP/product.log" 2>&1
+          exec >"$RUNNER_TEMP/product.log" 2>&1
+          python -m pytest tests/ "--junitxml=$RUNNER_TEMP/product.xml" "--basetemp=$RUNNER_TEMP/pt"
       - name: Check the example and a clean wheel installation
-        env:
-          WWTP_FIN_BUILD_PYTHON: .venv/bin/python
-        run: make check cleaninstall >"$RUNNER_TEMP/cleaninstall.log" 2>&1
+        run: |
+          exec >"$RUNNER_TEMP/cleaninstall.log" 2>&1
+          python -m wwtpfin.cli check -p examples/bot.yaml
+          python scripts/cleaninstall_check.py
       - name: Run the locked benchmark
         run: |
-          export PYTEST_ADDOPTS="--junitxml=$RUNNER_TEMP/benchmark.xml"
-          make benchmark BENCHMARK_REPO=../benchmark BENCHMARK_OUTPUT="$RUNNER_TEMP/results" >"$RUNNER_TEMP/benchmark.log" 2>&1
+          exec >"$RUNNER_TEMP/benchmark.log" 2>&1
+          temp="${RUNNER_TEMP//\\//}"
+          export PYTEST_ADDOPTS="--junitxml='$temp/benchmark.xml'"
+          python scripts/run_benchmark.py --benchmark-repo "$temp/benchmark" --output-dir "$temp/results"
       - name: Report aggregate results
         run: |
-          python - <<'PY'
+          python - 2>"$RUNNER_TEMP/summary-errors.log" <<'PY'
           import json
           import os
           from pathlib import Path
@@ -152,16 +160,11 @@ jobs:
           PY
 
   main-package:
-    needs: candidate
+    needs: verify
     if: ${{ !inputs.publish && !inputs.verify_only }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: dztabel-happy/wwtpfin-cli-core
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          ref: ${{ inputs.core_sha }}
-          persist-credentials: false
+      - *checkout-core
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
           node-version: '24'
@@ -196,12 +199,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: dztabel-happy/wwtpfin-cli-core
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          ref: ${{ inputs.core_sha }}
-          persist-credentials: false
+      - *checkout-core
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11'
@@ -221,11 +219,7 @@ jobs:
       - name: Pack the platform candidate
         run: python scripts/pack_npm.py --platform "${{ matrix.platform }}" --output platform-candidate > "$RUNNER_TEMP/pack.log" 2>&1
       - name: Install the candidate pair and verify the financial examples
-        run: |
-          status=0
-          python scripts/release_preflight.py --smoke main-candidate/*.tgz platform-candidate/*.tgz > "$RUNNER_TEMP/smoke.log" 2>&1 || status=$?
-          grep '^Acceptance: ' "$RUNNER_TEMP/smoke.log" || true
-          exit "$status"
+        run: python scripts/release_preflight.py --smoke main-candidate/*.tgz platform-candidate/*.tgz > "$RUNNER_TEMP/smoke.log" 2>&1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wwtpfin-${{ inputs.core_sha }}-${{ matrix.platform }}
@@ -239,12 +233,7 @@ jobs:
     if: ${{ !cancelled() && !inputs.verify_only && needs.candidate.result == 'success' && (inputs.publish || needs.platform.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: dztabel-happy/wwtpfin-cli-core
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          ref: ${{ inputs.core_sha }}
-          persist-credentials: false
+      - *checkout-core
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         with:
           node-version: '24'
