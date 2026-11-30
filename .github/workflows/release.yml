@@ -1,5 +1,5 @@
 name: Release wwtp-fin
-run-name: ${{ inputs.publish && 'Publish' || 'Rehearse' }} wwtp-fin ${{ inputs.core_sha }}
+run-name: ${{ inputs.verify_only && 'Verify' || inputs.publish && 'Publish' || 'Rehearse' }} wwtp-fin ${{ inputs.core_sha }}
 
 on:
   workflow_dispatch:
@@ -8,6 +8,10 @@ on:
         description: Full private wwtp-fin commit SHA (40 lowercase hex characters)
         required: true
         type: string
+      verify_only:
+        description: Run native product and locked benchmark checks on macOS and Linux
+        default: false
+        type: boolean
       publish:
         description: Publish the tarballs accepted in a successful rehearsal
         default: false
@@ -21,7 +25,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: wwtpfin-npm-release
+  group: ${{ inputs.verify_only && format('wwtpfin-verify-{0}', inputs.core_sha) || 'wwtpfin-npm-release' }}
   cancel-in-progress: false
 
 env:
@@ -33,10 +37,18 @@ jobs:
   candidate:
     runs-on: ubuntu-latest
     steps:
-      - name: Check release identity
+      - name: Check the selected mode and commit
         shell: bash
+        env:
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          [[ "$GITHUB_REF" == refs/heads/main && "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$VERIFY_ONLY" == true ]]; then
+            [[ "$PUBLISH" == false ]]
+          else
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+          fi
       - name: Match the rehearsal to both immutable commits
         if: inputs.publish
         env:
@@ -50,9 +62,98 @@ jobs:
               .path == ".github/workflows/release.yml" and .head_branch == "main" and
               .head_sha == $public and .display_title == ("Rehearse wwtp-fin " + $core)'
 
+  verify:
+    name: Native verification on ${{ matrix.os }}
+    needs: candidate
+    if: inputs.verify_only
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: core
+    steps:
+      - name: Check out both pinned revisions
+        working-directory: .
+        env:
+          CORE_READ_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+          BENCHMARK_READ_KEY: ${{ secrets.BENCHMARK_READ_KEY }}
+        run: |
+          exec >"$RUNNER_TEMP/checkout.log" 2>&1
+          umask 077
+          keys=$(mktemp -d "$RUNNER_TEMP/verify-ssh.XXXXXX")
+          trap 'rm -f "$keys/core" "$keys/benchmark" "$keys/known_hosts"; rmdir "$keys"' EXIT
+          printf '%s\n' "$CORE_READ_KEY" | tr -d '\r' > "$keys/core"
+          printf '%s\n' "$BENCHMARK_READ_KEY" | tr -d '\r' > "$keys/benchmark"
+          unset CORE_READ_KEY BENCHMARK_READ_KEY
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keys/known_hosts"
+          checkout() {
+            local dest=$1 slug=$2 revision=$3
+            git init -q "$dest"
+            git -C "$dest" remote add origin "https://github.com/$slug.git"
+            GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$keys/known_hosts' -i '$keys/$dest'" \
+              git -C "$dest" fetch -q --no-tags --depth=1 "git@github.com:$slug.git" "$revision"
+            git -C "$dest" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$dest" rev-parse HEAD)" = "$revision"
+          }
+          checkout core "$GITHUB_REPOSITORY-core" "$CORE_SHA"
+          benchmark="$GITHUB_REPOSITORY_OWNER/wwtpfin-benchmarks"
+          test "$(jq -er .repository core/benchmark.lock.json)" = "https://github.com/$benchmark.git"
+          revision=$(jq -er .revision core/benchmark.lock.json)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          checkout benchmark "$benchmark" "$revision"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Install development dependencies
+        run: |
+          exec >"$RUNNER_TEMP/install.log" 2>&1
+          python -m venv .venv
+          .venv/bin/python -m pip install -e '.[dev]'
+      - name: Run the full product suite
+        run: |
+          export PYTEST_ADDOPTS="--junitxml=$RUNNER_TEMP/product.xml"
+          make test >"$RUNNER_TEMP/product.log" 2>&1
+      - name: Check the example and a clean wheel installation
+        env:
+          WWTP_FIN_BUILD_PYTHON: .venv/bin/python
+        run: make check cleaninstall >"$RUNNER_TEMP/cleaninstall.log" 2>&1
+      - name: Run the locked benchmark
+        run: |
+          export PYTEST_ADDOPTS="--junitxml=$RUNNER_TEMP/benchmark.xml"
+          make benchmark BENCHMARK_REPO=../benchmark BENCHMARK_OUTPUT="$RUNNER_TEMP/results" >"$RUNNER_TEMP/benchmark.log" 2>&1
+      - name: Report aggregate results
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          def passed(name):
+              tests = ElementTree.parse(temp / name).iter("testcase")
+              return sum(all(t.find(tag) is None for tag in ("skipped", "failure", "error")) for t in tests)
+
+          product = passed("product.xml")
+          harness = passed("benchmark.xml")
+          result = json.loads((temp / "results/summary.json").read_text(encoding="utf-8"))
+          cases = result["cases"]
+          if not (product and harness and cases) or result["exit_code"] or any(c["blocking"] for c in cases):
+              raise SystemExit("Incomplete native verification")
+          line = (f"{os.environ['RUNNER_OS']} {os.environ['RUNNER_ARCH']} @ {os.environ['CORE_SHA']} | "
+                  f"{product} product tests passed | {harness} benchmark tests passed | {len(cases)} cases passed")
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(line, file=summary)
+          PY
+
   main-package:
     needs: candidate
-    if: ${{ !inputs.publish }}
+    if: ${{ !inputs.publish && !inputs.verify_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
@@ -135,7 +236,7 @@ jobs:
 
   distribution:
     needs: [candidate, platform]
-    if: ${{ !cancelled() && needs.candidate.result == 'success' && (inputs.publish || needs.platform.result == 'success') }}
+    if: ${{ !cancelled() && !inputs.verify_only && needs.candidate.result == 'success' && (inputs.publish || needs.platform.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
